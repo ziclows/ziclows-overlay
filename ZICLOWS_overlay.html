@@ -1,0 +1,178 @@
+from pathlib import Path
+
+html = r'''<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ZICLOWS | Live Overlay</title>
+<style>
+:root{--green:#b7ff00;--blue:#00d9ff;--bg:rgba(4,8,14,.88);--white:#f4f8ff}
+*{box-sizing:border-box}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent;font-family:Arial,Helvetica,sans-serif;color:var(--white)}
+body{display:flex;align-items:flex-start;justify-content:center;padding:34px}
+#stack{width:min(680px,96vw);display:flex;flex-direction:column;gap:12px;align-items:center}
+.alert{position:relative;width:100%;min-height:126px;padding:20px 24px;border:1px solid rgba(183,255,0,.65);border-left:5px solid var(--green);border-radius:18px;background:linear-gradient(110deg,rgba(4,10,18,.96),rgba(8,23,36,.92));box-shadow:0 0 28px rgba(0,217,255,.18),inset 0 0 22px rgba(183,255,0,.06);display:flex;align-items:center;gap:18px;overflow:hidden;animation:enter .42s cubic-bezier(.2,.8,.2,1) both}
+.alert:after{content:"";position:absolute;inset:0;background:linear-gradient(105deg,transparent 30%,rgba(0,217,255,.13),transparent 70%);transform:translateX(-100%);animation:sweep 1.1s ease}
+.avatar{width:68px;height:68px;flex:0 0 68px;border-radius:50%;border:2px solid var(--blue);background:#102231;display:grid;place-items:center;font-size:29px;box-shadow:0 0 18px rgba(0,217,255,.25);overflow:hidden}
+.avatar img{width:100%;height:100%;object-fit:cover}
+.copy{min-width:0;flex:1}
+.brand{font-size:11px;letter-spacing:4px;font-weight:900;color:var(--green);margin-bottom:7px}
+.headline{font-size:clamp(19px,3vw,27px);font-weight:900;line-height:1.08;text-transform:uppercase;text-shadow:0 0 15px rgba(0,217,255,.2)}
+.sub{font-size:14px;color:#b9c8d7;margin-top:7px;overflow-wrap:anywhere}
+.kind{font-size:30px;filter:drop-shadow(0 0 10px rgba(183,255,0,.35))}
+@keyframes enter{from{opacity:0;transform:translateY(-22px) scale(.97)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes sweep{to{transform:translateX(100%)}}
+@keyframes exit{to{opacity:0;transform:translateX(35px) scale(.97)}}
+#hud{position:fixed;left:14px;bottom:14px;display:flex;align-items:center;gap:8px;padding:8px 11px;border:1px solid rgba(255,255,255,.13);border-radius:999px;background:rgba(3,8,14,.76);font-size:11px;color:#d6e3ef;backdrop-filter:blur(8px)}
+.dot{width:8px;height:8px;border-radius:50%;background:#ffb020;box-shadow:0 0 9px currentColor}
+#hud.connected .dot{background:#9cff00;color:#9cff00}
+#hud.error .dot{background:#ff5268;color:#ff5268}
+#tools{position:fixed;right:14px;bottom:14px;display:flex;gap:7px;opacity:.16;transition:opacity .2s}
+#tools:hover{opacity:1}
+button{border:1px solid rgba(0,217,255,.55);border-radius:9px;background:rgba(4,15,25,.94);color:#eafaff;padding:9px 11px;font-weight:700;cursor:pointer}
+button:hover{border-color:var(--green);color:var(--green)}
+#log{position:fixed;right:14px;top:14px;max-width:260px;padding:8px 10px;background:rgba(3,8,14,.72);border:1px solid rgba(255,255,255,.1);border-radius:9px;color:#9fb1c3;font:10px/1.4 monospace;display:none}
+body.debug #log{display:block}
+@media(max-width:500px){body{padding:18px 10px}.alert{padding:15px;min-height:100px}.avatar{width:54px;height:54px;flex-basis:54px}.kind{font-size:24px}}
+</style>
+</head>
+<body>
+<div id="stack" aria-live="polite"></div>
+<div id="hud"><span class="dot"></span><span id="status">Conectando con TikFinity…</span></div>
+<div id="log"></div>
+<div id="tools">
+  <button id="testFollow">Probar follow</button>
+  <button id="testGift">Probar regalo</button>
+  <button id="sound">Activar sonido</button>
+  <button id="debug">Debug</button>
+</div>
+<script>
+(() => {
+  const ENDPOINT = "ws://localhost:21213/";
+  const stack = document.getElementById("stack");
+  const statusEl = document.getElementById("status");
+  const hud = document.getElementById("hud");
+  const logEl = document.getElementById("log");
+  let socket, reconnectTimer, audioCtx, soundEnabled = false;
+
+  function log(message) {
+    const stamp = new Date().toLocaleTimeString();
+    logEl.textContent = stamp + " · " + message;
+    console.log("[ZICLOWS]", message);
+  }
+  function setStatus(text, state="") {
+    statusEl.textContent = text;
+    hud.className = state;
+  }
+  function get(obj, paths) {
+    for (const path of paths) {
+      let value = obj;
+      for (const key of path.split(".")) value = value && value[key];
+      if (value !== undefined && value !== null && value !== "") return value;
+    }
+    return "";
+  }
+  function playTone() {
+    if (!soundEnabled) return;
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      const now = audioCtx.currentTime;
+      [660,880].forEach((freq,i) => {
+        const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+        osc.type = "triangle"; osc.frequency.value = freq;
+        gain.gain.setValueAtTime(.0001, now+i*.09);
+        gain.gain.exponentialRampToValueAtTime(.12, now+i*.09+.025);
+        gain.gain.exponentialRampToValueAtTime(.0001, now+i*.09+.22);
+        osc.connect(gain); gain.connect(audioCtx.destination);
+        osc.start(now+i*.09); osc.stop(now+i*.09+.24);
+      });
+    } catch(e) { log("Audio no disponible: "+e.message); }
+  }
+  function showAlert(type, username, detail="", avatar="") {
+    const presets = {
+      follow:{label:"NUEVO SEGUIDOR",icon:"＋",sub:"Ahora forma parte de ZICLOWS"},
+      gift:{label:"REGALO RECIBIDO",icon:"✦",sub:detail || "¡Gracias por el apoyo!"},
+      like:{label:"LIKE RECIBIDO",icon:"♥",sub:detail || "¡Gracias por los likes!"},
+      share:{label:"COMPARTIÓ EL LIVE",icon:"↗",sub:"¡Gracias por compartir!"},
+      subscribe:{label:"NUEVA SUSCRIPCIÓN",icon:"★",sub:"¡Bienvenido al equipo!"},
+      chat:{label:"MENSAJE EN EL CHAT",icon:"▤",sub:detail || ""}
+    };
+    const p = presets[type] || {label:"NUEVA INTERACCIÓN",icon:"✦",sub:detail};
+    const card = document.createElement("div");
+    card.className = "alert";
+    const av = document.createElement("div"); av.className = "avatar";
+    if (avatar && typeof avatar === "string" && /^https?:\/\//i.test(avatar)) {
+      const img = document.createElement("img"); img.src=avatar; img.onerror=()=>{av.textContent="Z";}; av.appendChild(img);
+    } else av.textContent = (username || "Z").trim().charAt(0).toUpperCase() || "Z";
+    const copy = document.createElement("div"); copy.className="copy";
+    const brand = document.createElement("div"); brand.className="brand"; brand.textContent="ZICLOWS // LIVE";
+    const headline = document.createElement("div"); headline.className="headline"; headline.textContent=p.label;
+    const sub = document.createElement("div"); sub.className="sub"; sub.textContent=(username || "Alguien") + (p.sub ? " · "+p.sub : "");
+    const icon = document.createElement("div"); icon.className="kind"; icon.textContent=p.icon;
+    copy.append(brand,headline,sub); card.append(av,copy,icon); stack.prepend(card);
+    playTone();
+    setTimeout(()=>{card.style.animation="exit .35s ease forwards";setTimeout(()=>card.remove(),360);},5000);
+    while(stack.children.length>3) stack.lastElementChild.remove();
+  }
+  function handleMessage(raw) {
+    let packet;
+    try { packet = JSON.parse(raw); } catch { log("Mensaje no JSON"); return; }
+    if (!packet || typeof packet !== "object") return;
+    const event = String(packet.event || packet.type || "").toLowerCase();
+    const data = packet.data && typeof packet.data === "object" ? packet.data : packet;
+    if (event === "config" || event === "connected") { log("Handshake recibido"); return; }
+    const username = get(data,["user.nickname","nickname","uniqueId","username","userName","displayName","user.uniqueId","sender.nickname"]) || "Usuario";
+    const avatar = get(data,["user.profilePictureUrl","profilePictureUrl","profilePicture","avatar","user.avatar"]);
+    if (event === "follow") showAlert("follow",username,"",avatar);
+    else if (event === "gift") {
+      const giftName = get(data,["giftName","gift.name","giftDetails.giftName"]) || "Regalo";
+      const count = get(data,["repeatCount","giftCount","count"]) || 1;
+      showAlert("gift",username, giftName + (Number(count)>1 ? " ×"+count : ""),avatar);
+    } else if (event === "like") {
+      const count = get(data,["likeCount","likes","count"]) || 1;
+      showAlert("like",username,"+"+count+" likes",avatar);
+    } else if (event === "share") showAlert("share",username,"",avatar);
+    else if (event === "subscribe") showAlert("subscribe",username,"",avatar);
+    else if (event === "chat") {
+      const comment = get(data,["comment","message","text"]) || "";
+      showAlert("chat",username,comment,avatar);
+    }
+    log("Evento recibido: "+(event || "sin tipo"));
+  }
+  function connect() {
+    clearTimeout(reconnectTimer);
+    try {
+      socket = new WebSocket(ENDPOINT);
+      socket.onopen = () => { setStatus("TikFinity conectado","connected"); log("Conectado a "+ENDPOINT); };
+      socket.onmessage = e => handleMessage(e.data);
+      socket.onerror = () => { setStatus("No se pudo conectar","error"); log("Error WebSocket"); };
+      socket.onclose = () => {
+        setStatus("Desconectado · reintentando","error");
+        reconnectTimer = setTimeout(connect,3000);
+      };
+    } catch(e) {
+      setStatus("WebSocket no disponible","error"); log(e.message);
+      reconnectTimer = setTimeout(connect,3000);
+    }
+  }
+  document.getElementById("testFollow").onclick=()=>showAlert("follow","JugadorPrueba");
+  document.getElementById("testGift").onclick=()=>showAlert("gift","JugadorPrueba","Rosa ×1");
+  document.getElementById("sound").onclick=()=>{
+    soundEnabled=true;
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if(audioCtx.state==="suspended") audioCtx.resume();
+    playTone();
+    document.getElementById("sound").textContent="Sonido activado";
+  };
+  document.getElementById("debug").onclick=()=>document.body.classList.toggle("debug");
+  connect();
+})();
+</script>
+</body>
+</html>'''
+
+path = Path("/mnt/data/ZICLOWS_overlay.html")
+path.write_text(html, encoding="utf-8")
+print(f"Archivo creado: {path} ({path.stat().st_size:,} bytes)")
